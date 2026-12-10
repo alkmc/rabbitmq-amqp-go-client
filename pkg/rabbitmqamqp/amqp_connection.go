@@ -604,8 +604,16 @@ func (a *AmqpConnection) open(ctx context.Context, address string, connOptions *
 	a.azureConnection = azureConnection
 	a.session, err = a.azureConnection.NewSession(ctx, nil)
 	if err != nil {
+		_ = azureConnection.Close()
 		return fmt.Errorf("failed to open session, for the connection id:%s, error: %w", a.Id(), err)
 	}
+
+	if err := a.management.Open(ctx, a); err != nil {
+		_ = azureConnection.Close()
+		return err
+	}
+	Debug("Management interface opened", "ID", a.Id())
+
 	go func() {
 		<-azureConnection.Done()
 		{
@@ -620,13 +628,6 @@ func (a *AmqpConnection) open(ctx context.Context, address string, connOptions *
 		}
 
 	}()
-
-	err = a.management.Open(ctx, a)
-	if err != nil {
-		// TODO close connection?
-		return err
-	}
-	Debug("Management interface opened", "ID", a.Id())
 
 	return nil
 }
