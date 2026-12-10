@@ -1,10 +1,14 @@
 package rabbitmqamqp
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -201,4 +205,96 @@ var _ = Describe("AMQP connection Test", func() {
 		})
 	})
 
+	DescribeTable("AMQP connection that fails after the dial should close the connection",
+		func(performative byte) {
+			address, clientClosed := startFrameBlockingProxy(performative)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_, err := Dial(ctx, "amqp://"+address, nil)
+			Expect(err).To(HaveOccurred())
+			Eventually(clientClosed).Should(BeClosed())
+		},
+		Entry("when the session does not open", performativeBegin),
+		Entry("when the management links do not attach", performativeAttach),
+	)
+
 })
+
+// AMQP 1.0 performative codes marking where the proxy stops forwarding the broker's frames.
+const (
+	performativeBegin  byte = 0x11
+	performativeAttach byte = 0x12
+)
+
+// startFrameBlockingProxy proxies to the broker, hides its frames from the given performative on and reports when the client disconnects.
+func startFrameBlockingProxy(performative byte) (string, <-chan struct{}) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	Expect(err).NotTo(HaveOccurred())
+	DeferCleanup(listener.Close)
+	clientClosed := make(chan struct{})
+	go func() {
+		client, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer client.Close()
+		broker, err := net.Dial("tcp", "localhost:5672")
+		if err != nil {
+			return
+		}
+		defer broker.Close()
+		go func() {
+			_, _ = io.Copy(broker, client)
+			close(clientClosed)
+			_ = broker.Close()
+		}()
+		copyFramesUntil(client, broker, performative)
+	}()
+	return listener.Addr().String(), clientClosed
+}
+
+// copyFramesUntil forwards the broker's frames to the client until the given performative, then swallows the rest.
+func copyFramesUntil(dst io.Writer, src io.Reader, performative byte) {
+	for {
+		frame, err := readFrame(src)
+		if err != nil {
+			return
+		}
+		if isPerformative(frame, performative) {
+			_, _ = io.Copy(io.Discard, src)
+			return
+		}
+		if _, err := dst.Write(frame); err != nil {
+			return
+		}
+	}
+}
+
+// readFrame reads one protocol header, or one frame whose first 4 bytes hold its size.
+func readFrame(r io.Reader) ([]byte, error) {
+	header := make([]byte, 8)
+	if _, err := io.ReadFull(r, header); err != nil {
+		return nil, err
+	}
+	if isProtocolHeader(header) {
+		return header, nil
+	}
+	frame := make([]byte, binary.BigEndian.Uint32(header))
+	copy(frame, header)
+	_, err := io.ReadFull(r, frame[8:])
+	return frame, err
+}
+
+// isPerformative reports whether the frame body, found via the data offset in byte 4, is the given performative.
+func isPerformative(frame []byte, performative byte) bool {
+	if isProtocolHeader(frame) {
+		return false
+	}
+	body := frame[int(frame[4])*4:]
+	return bytes.HasPrefix(body, []byte{0x00, 0x53, performative})
+}
+
+// isProtocolHeader reports whether the bytes are an AMQP or SASL protocol header rather than a frame.
+func isProtocolHeader(b []byte) bool {
+	return bytes.HasPrefix(b, []byte("AMQP"))
+}
